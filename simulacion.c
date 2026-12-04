@@ -5,7 +5,7 @@
  *   - creador    : crea un archivo cada 2 s (desde t = 0)
  *   - eliminador : elimina un archivo aleatorio cada 5 s (desde t = 30)
  *   - accesador  : accede a una posición lógica aleatoria cada 5 s (desde t = 30)
- *   - principal  : supervisa; espera a que la simulación termine
+ *   - principal  : supervisa; espera a que la simulación termine o a que llegue Ctrl+C
  *
  * Todo el estado compartido (disco, tabla de archivos, estadísticas, registro) se
  * protege con un solo mutex. Para dormir, cada hilo usa pthread_cond_timedwait sobre
@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <signal.h>
 #include <time.h>
 #include <pthread.h>
 #include "simulacion.h"
@@ -33,6 +34,8 @@
 #define INICIO_EVENTOS     30   /* desde el segundo 30 ... */
 #define PERIODO_EVENTOS     5   /* ... eliminar y acceder cada 5 s */
 #define ARCHIVO_REGISTRO "registro_fragmentacion.csv"
+
+typedef enum { FIN_SIN_ESPACIO, FIN_FRAGMENTACION, FIN_SIN_MEMORIA, FIN_USUARIO } MotivoFin;
 
 typedef struct {
     int    creados;
@@ -58,10 +61,22 @@ static Estadisticas  stats;
 static FILE         *registro = NULL;
 
 static int           activa = 1;        /* 1 mientras la simulación corre */
+static MotivoFin     motivo_fin = FIN_USUARIO;
+static int           fallo_tam_kb = 0;  /* archivo que no cupo (para el resumen) */
+static int           fallo_bloques = 0;
 
 static pthread_mutex_t mutex    = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  cond_fin = PTHREAD_COND_INITIALIZER;
 static struct timespec t_inicio;
+
+/* Ctrl+C: el manejador solo levanta esta bandera (es lo único seguro dentro de un handler) */
+static volatile sig_atomic_t ctrl_c = 0;
+
+static void manejar_sigint(int sig)
+{
+    (void)sig;
+    ctrl_c = 1;
+}
 
 /* ===================== Manejo del tiempo ===================== */
 
@@ -104,9 +119,12 @@ static int esperar_hasta(int seg)
 }
 
 /* Marca el fin y despierta a todos los hilos que estén esperando. Se llama con el mutex tomado. */
-static void terminar_simulacion(void)
+static void terminar_simulacion(MotivoFin motivo)
 {
+    if (!activa)
+        return;
     activa = 0;
+    motivo_fin = motivo;
     pthread_cond_broadcast(&cond_fin);
 }
 
@@ -169,8 +187,7 @@ static void evento_crear(int t)
 {
     Archivo *a = malloc(sizeof(Archivo));
     if (a == NULL) {
-        fprintf(stderr, "Error: sin memoria\n");
-        terminar_simulacion();
+        terminar_simulacion(FIN_SIN_MEMORIA);
         return;
     }
     a->id = siguiente_id;
@@ -178,10 +195,14 @@ static void evento_crear(int t)
 
     ResultadoAsignacion r = asignar_archivo(&disco, param->mecanismo, a);
     if (r != ASIG_OK) {
+        fallo_tam_kb  = a->tam_kb;
+        fallo_bloques = a->n_datos + a->n_indices;
         printf("[t=%3ds] CREAR    archivo #%d (%d KB) necesita %d bloques -> NO SE PUDO ASIGNAR\n",
-               t, a->id, a->tam_kb, a->n_datos + a->n_indices);
+               t, a->id, a->tam_kb, fallo_bloques);
         free(a);
-        terminar_simulacion();
+        if (r == ASIG_SIN_ESPACIO)        terminar_simulacion(FIN_SIN_ESPACIO);
+        else if (r == ASIG_FRAGMENTACION) terminar_simulacion(FIN_FRAGMENTACION);
+        else                              terminar_simulacion(FIN_SIN_MEMORIA);
         return;
     }
 
@@ -287,22 +308,83 @@ static void *hilo_accesador(void *arg)
 
 /* ===================== Estadísticas finales ===================== */
 
-static void mostrar_resumen(int t_final)
+static void mostrar_estadisticas(int t_final)
 {
-    InfoFragmentacion f = disco_fragmentacion(&disco);
+    long datos = 0, indices = 0, bytes_utiles = 0;
+    for (int i = 0; i < n_archivos; i++) {
+        datos   += archivos[i]->n_datos;
+        indices += archivos[i]->n_indices;
+        bytes_utiles += (long)archivos[i]->tam_kb * 1024;
+    }
 
-    printf("\n--- Resumen (t=%d s) ---\n", t_final);
-    printf("Archivos creados: %d | eliminados: %d | en disco: %d\n",
-           stats.creados, stats.eliminados, n_archivos);
-    printf("Bloques libres: %d / %d\n", disco.libres, disco.num_bloques);
-    if (stats.accesos_realizados > 0)
-        printf("Accesos: %d, promedio %.2f lecturas (min %d, max %d)\n",
-               stats.accesos_realizados, (double)stats.suma_accesos / stats.accesos_realizados,
-               stats.min_accesos, stats.max_accesos);
-    printf("Frag. externa final %.2f%%", f.porcentaje);
+    long ocupados = disco.num_bloques - disco.libres;
+    long bytes_punteros = 0;
+    if (param->mecanismo == ENLAZADA)
+        bytes_punteros = datos * TAM_PUNTERO;           /* un puntero por bloque de datos */
+    else if (param->mecanismo == INDEXADA)
+        bytes_punteros = indices * disco.tam_bloque;    /* bloques índice completos */
+
+    /* Fragmentación interna: espacio sobrante en el último bloque de cada archivo */
+    long capacidad_datos = datos * bytes_datos_por_bloque(param->mecanismo, disco.tam_bloque);
+    long frag_interna = capacidad_datos - bytes_utiles;
+
+    InfoFragmentacion f = disco_fragmentacion(&disco);
+    double total_kb = (double)disco.num_bloques * disco.tam_bloque / 1024.0;
+
+    printf("\n================= ESTADISTICAS FINALES =================\n");
+    printf("Mecanismo                  : %s\n", nombre_mecanismo(param->mecanismo));
+    printf("Disco                      : %d MB, bloques de %d KB -> %d bloques\n",
+           param->tam_disco_mb, param->tam_bloque_kb, disco.num_bloques);
+    printf("Tiempo simulado            : %d s\n", t_final);
+
+    printf("\n-- Motivo de termino --\n");
+    if (motivo_fin == FIN_SIN_ESPACIO)
+        printf("No hay espacio: el archivo #%d (%d KB) necesitaba %d bloques y quedaban %d libres.\n",
+               siguiente_id, fallo_tam_kb, fallo_bloques, disco.libres);
+    else if (motivo_fin == FIN_FRAGMENTACION)
+        printf("Fragmentacion externa: el archivo #%d (%d KB) necesitaba %d bloques seguidos;\n"
+               "habia %d libres en total, pero el hueco mas grande era de %d.\n",
+               siguiente_id, fallo_tam_kb, fallo_bloques, disco.libres, f.mayor_hueco);
+    else if (motivo_fin == FIN_SIN_MEMORIA)
+        printf("Error de memoria del simulador.\n");
+    else
+        printf("Simulacion interrumpida por el usuario (Ctrl+C).\n");
+
+    printf("\n-- Archivos --\n");
+    printf("Creados                    : %d\n", stats.creados);
+    printf("Eliminados                 : %d\n", stats.eliminados);
+    printf("En disco al terminar       : %d\n", n_archivos);
+
+    printf("\n-- Utilizacion del disco --\n");
+    printf("Bloques ocupados           : %ld / %d (%.2f%%)\n",
+           ocupados, disco.num_bloques, 100.0 * ocupados / disco.num_bloques);
+    printf("  de datos                 : %ld\n", datos);
+    printf("  indice                   : %ld\n", indices);
+    printf("Bloques libres             : %d (%.2f%%)\n",
+           disco.libres, 100.0 * disco.libres / disco.num_bloques);
+    printf("Datos reales de archivos   : %.2f KB (%.2f%% del disco)\n",
+           bytes_utiles / 1024.0, 100.0 * (bytes_utiles / 1024.0) / total_kb);
+    printf("Espacio en punteros/indices: %.2f KB\n", bytes_punteros / 1024.0);
+    printf("Fragmentacion interna      : %.2f KB\n", frag_interna / 1024.0);
+
+    printf("\n-- Fragmentacion externa --\n");
+    printf("Final                      : %.2f%% (%d huecos, mayor hueco %d bloques)\n",
+           f.porcentaje, f.huecos, f.mayor_hueco);
     if (stats.muestras_frag > 0)
-        printf(" | promedio %.2f%% | maxima %.2f%%", stats.suma_frag / stats.muestras_frag, stats.max_frag);
-    printf("\n");
+        printf("Promedio / maxima          : %.2f%% / %.2f%% (%d muestras, ver %s)\n",
+               stats.suma_frag / stats.muestras_frag, stats.max_frag,
+               stats.muestras_frag, ARCHIVO_REGISTRO);
+    if (param->mecanismo != CONTIGUA)
+        printf("(en %s no impide asignar: los bloques no necesitan estar seguidos)\n",
+               nombre_mecanismo(param->mecanismo));
+
+    printf("\n-- Accesos a posiciones logicas --\n");
+    printf("Accesos simulados          : %d\n", stats.accesos_realizados);
+    if (stats.accesos_realizados > 0)
+        printf("Lecturas de disco por acceso: promedio %.2f | min %d | max %d\n",
+               (double)stats.suma_accesos / stats.accesos_realizados,
+               stats.min_accesos, stats.max_accesos);
+    printf("=========================================================\n");
 }
 
 static void liberar_todo(void)
@@ -332,7 +414,7 @@ static void mostrar_encabezado(void)
     else if (param->mecanismo == INDEXADA)
         printf("Cada bloque indice guarda %d punteros (%d a datos + 1 al siguiente indice)\n",
                disco.tam_bloque / TAM_PUNTERO, disco.tam_bloque / TAM_PUNTERO - 1);
-    printf("Hilos: creador (cada %d s) | eliminador y accesador (cada %d s desde t=%d s)\n\n",
+    printf("Hilos: creador (cada %d s) | eliminador y accesador (cada %d s desde t=%d s) | Ctrl+C para terminar\n\n",
            PERIODO_CREACION, PERIODO_EVENTOS, INICIO_EVENTOS);
 }
 
@@ -352,6 +434,7 @@ int simulacion_ejecutar(const Parametros *p)
         printf("Aviso: no se pudo crear %s, se sigue sin registro en archivo.\n", ARCHIVO_REGISTRO);
 
     mostrar_encabezado();
+    signal(SIGINT, manejar_sigint);
     clock_gettime(CLOCK_REALTIME, &t_inicio);
 
     pthread_t creador, eliminador, accesador;
@@ -362,10 +445,19 @@ int simulacion_ejecutar(const Parametros *p)
         exit(EXIT_FAILURE);
     }
 
-    /* El hilo principal espera a que algún hilo termine la simulación */
+    /* El hilo principal supervisa: espera a que la simulación termine,
+       revisando cada 100 ms si el usuario apretó Ctrl+C. */
     pthread_mutex_lock(&mutex);
-    while (activa)
-        pthread_cond_wait(&cond_fin, &mutex);
+    while (activa) {
+        if (ctrl_c) {
+            terminar_simulacion(FIN_USUARIO);
+            break;
+        }
+        struct timespec limite;
+        clock_gettime(CLOCK_REALTIME, &limite);
+        limite = sumar_ms(limite, 100);
+        pthread_cond_timedwait(&cond_fin, &mutex, &limite);
+    }
     pthread_mutex_unlock(&mutex);
 
     pthread_join(creador, NULL);
@@ -376,7 +468,7 @@ int simulacion_ejecutar(const Parametros *p)
     int t_final = segundos_transcurridos();
     printf("\n");
     disco_mostrar_mapa(&disco);
-    mostrar_resumen(t_final);
+    mostrar_estadisticas(t_final);
     liberar_todo();
     return EXIT_SUCCESS;
 }
