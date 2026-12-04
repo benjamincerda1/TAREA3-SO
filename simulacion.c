@@ -7,7 +7,7 @@
  *   - accesador  : accede a una posición lógica aleatoria cada 5 s (desde t = 30)
  *   - principal  : supervisa; espera a que la simulación termine
  *
- * Todo el estado compartido (disco, tabla de archivos, estadísticas) se
+ * Todo el estado compartido (disco, tabla de archivos, estadísticas, registro) se
  * protege con un solo mutex. Para dormir, cada hilo usa pthread_cond_timedwait sobre
  * "cond_fin": así espera hasta su próximo segundo, pero si la simulación termina antes
  * (pthread_cond_broadcast) se despierta de inmediato en vez de quedarse durmiendo.
@@ -32,6 +32,7 @@
 #define PERIODO_CREACION    2   /* crear un archivo cada 2 s */
 #define INICIO_EVENTOS     30   /* desde el segundo 30 ... */
 #define PERIODO_EVENTOS     5   /* ... eliminar y acceder cada 5 s */
+#define ARCHIVO_REGISTRO "registro_fragmentacion.csv"
 
 typedef struct {
     int    creados;
@@ -40,6 +41,9 @@ typedef struct {
     long   suma_accesos;
     int    min_accesos;
     int    max_accesos;
+    int    muestras_frag;
+    double suma_frag;
+    double max_frag;
 } Estadisticas;
 
 /* ===================== Estado compartido (protegido por "mutex") ===================== */
@@ -51,6 +55,7 @@ static int           n_archivos = 0;
 static int           capacidad_archivos = 0;
 static int           siguiente_id = 1;
 static Estadisticas  stats;
+static FILE         *registro = NULL;
 
 static int           activa = 1;        /* 1 mientras la simulación corre */
 
@@ -131,6 +136,33 @@ static Archivo *quitar_archivo(int i)
     return a;
 }
 
+/* ===================== Registro de fragmentación ===================== */
+
+static void mostrar_estado(void)
+{
+    InfoFragmentacion f = disco_fragmentacion(&disco);
+    printf("         estado: libres %d/%d bloques (%.1f%%) | huecos %d | mayor hueco %d | frag. externa %.1f%%\n",
+           disco.libres, disco.num_bloques, 100.0 * disco.libres / disco.num_bloques,
+           f.huecos, f.mayor_hueco, f.porcentaje);
+}
+
+/* Guarda una muestra de la fragmentación externa (en las estadísticas y en el CSV) */
+static void registrar_fragmentacion(int t, const char *evento)
+{
+    InfoFragmentacion f = disco_fragmentacion(&disco);
+
+    stats.muestras_frag++;
+    stats.suma_frag += f.porcentaje;
+    if (f.porcentaje > stats.max_frag)
+        stats.max_frag = f.porcentaje;
+
+    if (registro != NULL) {
+        fprintf(registro, "%d,%s,%d,%d,%d,%d,%.2f\n", t, evento, n_archivos,
+                disco.libres, f.huecos, f.mayor_hueco, f.porcentaje);
+        fflush(registro);
+    }
+}
+
 /* ===================== Eventos (siempre se ejecutan con el mutex tomado) ===================== */
 
 static void evento_crear(int t)
@@ -165,7 +197,8 @@ static void evento_crear(int t)
     printf("\n");
 
     mostrar_bloques_archivo(&disco, param->mecanismo, a);
-    printf("         libres: %d/%d bloques\n", disco.libres, disco.num_bloques);
+    registrar_fragmentacion(t, "creacion");
+    mostrar_estado();
 }
 
 static void evento_eliminar(int t)
@@ -184,7 +217,8 @@ static void evento_eliminar(int t)
     free(a);
     stats.eliminados++;
 
-    printf("         libres: %d/%d bloques\n", disco.libres, disco.num_bloques);
+    registrar_fragmentacion(t, "eliminacion");
+    mostrar_estado();
     disco_mostrar_mapa(&disco);
 }
 
@@ -255,6 +289,8 @@ static void *hilo_accesador(void *arg)
 
 static void mostrar_resumen(int t_final)
 {
+    InfoFragmentacion f = disco_fragmentacion(&disco);
+
     printf("\n--- Resumen (t=%d s) ---\n", t_final);
     printf("Archivos creados: %d | eliminados: %d | en disco: %d\n",
            stats.creados, stats.eliminados, n_archivos);
@@ -263,6 +299,10 @@ static void mostrar_resumen(int t_final)
         printf("Accesos: %d, promedio %.2f lecturas (min %d, max %d)\n",
                stats.accesos_realizados, (double)stats.suma_accesos / stats.accesos_realizados,
                stats.min_accesos, stats.max_accesos);
+    printf("Frag. externa final %.2f%%", f.porcentaje);
+    if (stats.muestras_frag > 0)
+        printf(" | promedio %.2f%% | maxima %.2f%%", stats.suma_frag / stats.muestras_frag, stats.max_frag);
+    printf("\n");
 }
 
 static void liberar_todo(void)
@@ -274,6 +314,8 @@ static void liberar_todo(void)
     }
     free(archivos);
     disco_destruir(&disco);
+    if (registro != NULL)
+        fclose(registro);
 }
 
 /* ===================== Programa de la simulación ===================== */
@@ -302,6 +344,12 @@ int simulacion_ejecutar(const Parametros *p)
         fprintf(stderr, "Error: no hay memoria para representar el disco\n");
         return EXIT_FAILURE;
     }
+
+    registro = fopen(ARCHIVO_REGISTRO, "w");
+    if (registro != NULL)
+        fprintf(registro, "segundo,evento,archivos,bloques_libres,huecos,mayor_hueco,frag_externa_pct\n");
+    else
+        printf("Aviso: no se pudo crear %s, se sigue sin registro en archivo.\n", ARCHIVO_REGISTRO);
 
     mostrar_encabezado();
     clock_gettime(CLOCK_REALTIME, &t_inicio);

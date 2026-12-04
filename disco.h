@@ -20,10 +20,17 @@ typedef struct {
     int   libres;       /* contador de bloques libres */
 } Disco;
 
+typedef struct {
+    int    huecos;       /* cantidad de tramos de bloques libres consecutivos */
+    int    mayor_hueco;  /* largo (en bloques) del tramo libre más grande */
+    double porcentaje;   /* fragmentación externa en % */
+} InfoFragmentacion;
+
 int  disco_crear(Disco *d, int tam_disco_mb, int tam_bloque_kb);
 void disco_destruir(Disco *d);
 void disco_ocupar(Disco *d, int bloque, int id_archivo, char tipo);
 void disco_liberar(Disco *d, int bloque);
+InfoFragmentacion disco_fragmentacion(const Disco *d);
 void disco_mostrar_mapa(const Disco *d);
 
 #endif
