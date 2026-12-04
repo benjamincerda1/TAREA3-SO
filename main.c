@@ -21,11 +21,6 @@ int main(int argc, char *argv[])
     obtener_parametros(argc, argv, &p);
     srand(p.semilla);
 
-    if (p.mecanismo == INDEXADA) {
-        printf("La asignacion indexada aun no esta implementada\n");
-        return EXIT_SUCCESS;
-    }
-
     if (!disco_crear(&disco, p.tam_disco_mb, p.tam_bloque_kb)) {
         fprintf(stderr, "Error: no hay memoria para representar el disco\n");
         return EXIT_FAILURE;

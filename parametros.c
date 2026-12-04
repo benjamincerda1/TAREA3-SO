@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <time.h>
 #include "parametros.h"
+#include "asignacion.h"
 
 #define MAX_DISCO_MB 65536       /* 64 GB */
 #define MAX_BLOQUES  (1 << 22)   /* límite de bloques para no usar demasiada RAM */
@@ -75,6 +76,7 @@ static const char *validar_minimo(long min_kb)
     return NULL;
 }
 
+/* El archivo más grande posible debe caber, al menos, en el disco vacío */
 static const char *validar_maximo(long max_kb, const Parametros *p)
 {
     long disco_kb = (long)p->tam_disco_mb * 1024;
@@ -82,6 +84,13 @@ static const char *validar_maximo(long max_kb, const Parametros *p)
         return "el tamano maximo debe ser mayor o igual al minimo";
     if (max_kb > disco_kb)
         return "el tamano maximo de archivo no puede superar el tamano del disco";
+
+    int tam_bloque  = p->tam_bloque_kb * 1024;
+    int num_bloques = (int)(disco_kb / p->tam_bloque_kb);
+    int datos   = bloques_datos_necesarios(p->mecanismo, (int)max_kb, tam_bloque);
+    int indices = bloques_indice_necesarios(p->mecanismo, datos, tam_bloque);
+    if (datos + indices > num_bloques)
+        return "el archivo maximo no cabe ni en el disco vacio (considerando punteros/indices)";
     return NULL;
 }
 

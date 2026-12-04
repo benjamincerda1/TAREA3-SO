@@ -21,14 +21,17 @@ int bloques_datos_necesarios(Mecanismo m, int tam_kb, int tam_bloque)
     return (int)((bytes + util - 1) / util);
 }
 
-/* Bloques índice que necesita el archivo (solo indexada) */
+/*
+ * Solo en indexada. Un bloque índice guarda tam_bloque / TAM_PUNTERO punteros.
+ * El último puntero se reserva para enlazar con el siguiente bloque índice
+ * (esquema enlazado de bloques índice), así que cada uno apunta a (P - 1) bloques de datos.
+ */
 int bloques_indice_necesarios(Mecanismo m, int n_datos, int tam_bloque)
 {
-    /* Se completa junto con la asignacion indexada */
-    (void)m;
-    (void)n_datos;
-    (void)tam_bloque;
-    return 0;
+    if (m != INDEXADA)
+        return 0;
+    int punteros_datos = tam_bloque / TAM_PUNTERO - 1;
+    return (n_datos + punteros_datos - 1) / punteros_datos;
 }
 
 /* ---------------- Funciones auxiliares de búsqueda ---------------- */
@@ -94,6 +97,34 @@ static void asignar_enlazada(Disco *d, Archivo *a)
     a->inicio = a->datos[0];
 }
 
+static int asignar_indexada(Disco *d, Archivo *a)
+{
+    int total = a->n_indices + a->n_datos;
+    int *bloques = malloc(total * sizeof(int));
+    if (bloques == NULL)
+        return 0;
+
+    tomar_bloques_libres(d, total, bloques);
+
+    /* Los primeros bloques obtenidos serán índices y el resto datos */
+    for (int i = 0; i < a->n_indices; i++) {
+        a->indices[i] = bloques[i];
+        disco_ocupar(d, bloques[i], a->id, 'I');
+    }
+    for (int i = 0; i < a->n_datos; i++) {
+        a->datos[i] = bloques[a->n_indices + i];
+        disco_ocupar(d, a->datos[i], a->id, 'D');
+    }
+
+    /* El último puntero de cada bloque índice apunta al siguiente bloque índice */
+    for (int i = 0; i < a->n_indices - 1; i++)
+        d->siguiente[a->indices[i]] = a->indices[i + 1];
+
+    a->inicio = a->indices[0];
+    free(bloques);
+    return 1;
+}
+
 /*
  * Intenta ubicar el archivo a->tam_kb en el disco.
  * Si no se puede, el disco queda intacto y se indica el motivo.
@@ -129,7 +160,8 @@ ResultadoAsignacion asignar_archivo(Disco *d, Mecanismo m, Archivo *a)
         asignar_contigua(d, a, inicio);
     else if (m == ENLAZADA)
         asignar_enlazada(d, a);
-    /* TODO: indexada */
+    else if (!asignar_indexada(d, a))
+        return ASIG_SIN_MEMORIA;
 
     return ASIG_OK;
 }
@@ -190,10 +222,23 @@ ResultadoAcceso acceder_posicion(const Disco *d, Mecanismo m, const Archivo *a, 
         }
         r.bloque_fisico = actual;
         r.accesos = total_pasos;
+
     } else {
-        /* TODO: indexada */
-        r.bloque_fisico = -1;
-        r.accesos = 0;
+        /* Se leen bloques índice hasta llegar al que tiene el puntero, y luego el dato. */
+        int punteros_datos = d->tam_bloque / TAM_PUNTERO - 1;
+        int indice_num = r.bloque_logico / punteros_datos;   /* qué bloque índice */
+        int entrada    = r.bloque_logico % punteros_datos;   /* qué entrada dentro de él */
+
+        int actual = a->inicio;
+        printf("indice[%d]", actual);
+        for (int i = 0; i < indice_num; i++) {
+            actual = d->siguiente[actual];
+            printf(" -> indice[%d]", actual);
+        }
+        /* El bloque índice número k contiene las entradas datos[k*P' .. k*P'+P'-1] */
+        r.bloque_fisico = a->datos[indice_num * punteros_datos + entrada];
+        r.accesos = indice_num + 2;   /* (indice_num + 1) índices + 1 bloque de datos */
+        printf(" -> entrada %d -> dato %d", entrada, r.bloque_fisico);
     }
 
     printf("\n");
@@ -221,6 +266,12 @@ void mostrar_bloques_archivo(const Disco *d, Mecanismo m, const Archivo *a)
         printf("cadena ");
         mostrar_lista(a->datos, a->n_datos, " -> ");
         printf(" -> FIN");
+    } else {
+        printf("indice(s) [");
+        mostrar_lista(a->indices, a->n_indices, ", ");
+        printf("] datos [");
+        mostrar_lista(a->datos, a->n_datos, ", ");
+        printf("]");
     }
     printf("\n");
 }
