@@ -3,6 +3,8 @@
  *
  * Hilos:
  *   - creador    : crea un archivo cada 2 s (desde t = 0)
+ *   - eliminador : elimina un archivo aleatorio cada 5 s (desde t = 30)
+ *   - accesador  : accede a una posición lógica aleatoria cada 5 s (desde t = 30)
  *   - principal  : supervisa; espera a que la simulación termine
  *
  * Todo el estado compartido (disco, tabla de archivos, estadísticas) se
@@ -28,9 +30,16 @@
 #endif
 
 #define PERIODO_CREACION    2   /* crear un archivo cada 2 s */
+#define INICIO_EVENTOS     30   /* desde el segundo 30 ... */
+#define PERIODO_EVENTOS     5   /* ... eliminar y acceder cada 5 s */
 
 typedef struct {
     int    creados;
+    int    eliminados;
+    int    accesos_realizados;
+    long   suma_accesos;
+    int    min_accesos;
+    int    max_accesos;
 } Estadisticas;
 
 /* ===================== Estado compartido (protegido por "mutex") ===================== */
@@ -113,6 +122,15 @@ static void agregar_archivo(Archivo *a)
     archivos[n_archivos++] = a;
 }
 
+/* Saca el archivo de la posición i (se reemplaza por el último, el orden no importa) */
+static Archivo *quitar_archivo(int i)
+{
+    Archivo *a = archivos[i];
+    archivos[i] = archivos[n_archivos - 1];
+    n_archivos--;
+    return a;
+}
+
 /* ===================== Eventos (siempre se ejecutan con el mutex tomado) ===================== */
 
 static void evento_crear(int t)
@@ -150,9 +168,58 @@ static void evento_crear(int t)
     printf("         libres: %d/%d bloques\n", disco.libres, disco.num_bloques);
 }
 
+static void evento_eliminar(int t)
+{
+    if (n_archivos == 0) {
+        printf("[t=%3ds] ELIMINAR (no hay archivos en el disco)\n", t);
+        return;
+    }
+
+    Archivo *a = quitar_archivo(rand() % n_archivos);
+    printf("[t=%3ds] ELIMINAR archivo #%d (%d KB) -> se liberan %d bloques\n",
+           t, a->id, a->tam_kb, a->n_datos + a->n_indices);
+    mostrar_bloques_archivo(&disco, param->mecanismo, a);
+
+    liberar_archivo(&disco, a);
+    free(a);
+    stats.eliminados++;
+
+    printf("         libres: %d/%d bloques\n", disco.libres, disco.num_bloques);
+    disco_mostrar_mapa(&disco);
+}
+
+static void evento_acceder(int t)
+{
+    if (n_archivos == 0) {
+        printf("[t=%3ds] ACCESO   (no hay archivos en el disco)\n", t);
+        return;
+    }
+
+    Archivo *a = archivos[rand() % n_archivos];
+    long tam_bytes = (long)a->tam_kb * 1024;
+    /* Byte al azar dentro del archivo. Se combinan dos rand() porque un archivo
+       grande puede tener más bytes que RAND_MAX. */
+    long posicion = ((long)rand() * RAND_MAX + rand()) % tam_bytes;
+
+    printf("[t=%3ds] ACCESO   archivo #%d (%d KB) -> posicion logica %ld (byte)\n",
+           t, a->id, a->tam_kb, posicion);
+
+    ResultadoAcceso r = acceder_posicion(&disco, param->mecanismo, a, posicion);
+
+    printf("         bloque logico %d -> bloque fisico %d | accesos a disco: %d\n",
+           r.bloque_logico, r.bloque_fisico, r.accesos);
+
+    stats.accesos_realizados++;
+    stats.suma_accesos += r.accesos;
+    if (stats.accesos_realizados == 1 || r.accesos < stats.min_accesos)
+        stats.min_accesos = r.accesos;
+    if (r.accesos > stats.max_accesos)
+        stats.max_accesos = r.accesos;
+}
+
 /* ===================== Hilos ===================== */
 
-/* El hilo toma el mutex una vez y solo lo suelta mientras duerme en esperar_hasta() */
+/* Cada hilo toma el mutex una vez y solo lo suelta mientras duerme en esperar_hasta() */
 
 static void *hilo_creador(void *arg)
 {
@@ -164,13 +231,38 @@ static void *hilo_creador(void *arg)
     return NULL;
 }
 
+static void *hilo_eliminador(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&mutex);
+    for (int seg = INICIO_EVENTOS; esperar_hasta(seg); seg += PERIODO_EVENTOS)
+        evento_eliminar(seg);
+    pthread_mutex_unlock(&mutex);
+    return NULL;
+}
+
+static void *hilo_accesador(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&mutex);
+    for (int seg = INICIO_EVENTOS; esperar_hasta(seg); seg += PERIODO_EVENTOS)
+        evento_acceder(seg);
+    pthread_mutex_unlock(&mutex);
+    return NULL;
+}
+
 /* ===================== Estadísticas finales ===================== */
 
 static void mostrar_resumen(int t_final)
 {
     printf("\n--- Resumen (t=%d s) ---\n", t_final);
-    printf("Archivos creados: %d | en disco: %d\n", stats.creados, n_archivos);
+    printf("Archivos creados: %d | eliminados: %d | en disco: %d\n",
+           stats.creados, stats.eliminados, n_archivos);
     printf("Bloques libres: %d / %d\n", disco.libres, disco.num_bloques);
+    if (stats.accesos_realizados > 0)
+        printf("Accesos: %d, promedio %.2f lecturas (min %d, max %d)\n",
+               stats.accesos_realizados, (double)stats.suma_accesos / stats.accesos_realizados,
+               stats.min_accesos, stats.max_accesos);
 }
 
 static void liberar_todo(void)
@@ -198,7 +290,8 @@ static void mostrar_encabezado(void)
     else if (param->mecanismo == INDEXADA)
         printf("Cada bloque indice guarda %d punteros (%d a datos + 1 al siguiente indice)\n",
                disco.tam_bloque / TAM_PUNTERO, disco.tam_bloque / TAM_PUNTERO - 1);
-    printf("Hilo creador: un archivo cada %d s\n\n", PERIODO_CREACION);
+    printf("Hilos: creador (cada %d s) | eliminador y accesador (cada %d s desde t=%d s)\n\n",
+           PERIODO_CREACION, PERIODO_EVENTOS, INICIO_EVENTOS);
 }
 
 int simulacion_ejecutar(const Parametros *p)
@@ -213,9 +306,11 @@ int simulacion_ejecutar(const Parametros *p)
     mostrar_encabezado();
     clock_gettime(CLOCK_REALTIME, &t_inicio);
 
-    pthread_t creador;
-    if (pthread_create(&creador, NULL, hilo_creador, NULL) != 0) {
-        fprintf(stderr, "Error: no se pudo crear el hilo\n");
+    pthread_t creador, eliminador, accesador;
+    if (pthread_create(&creador, NULL, hilo_creador, NULL) != 0 ||
+        pthread_create(&eliminador, NULL, hilo_eliminador, NULL) != 0 ||
+        pthread_create(&accesador, NULL, hilo_accesador, NULL) != 0) {
+        fprintf(stderr, "Error: no se pudieron crear los hilos\n");
         exit(EXIT_FAILURE);
     }
 
@@ -226,8 +321,10 @@ int simulacion_ejecutar(const Parametros *p)
     pthread_mutex_unlock(&mutex);
 
     pthread_join(creador, NULL);
+    pthread_join(eliminador, NULL);
+    pthread_join(accesador, NULL);
 
-    /* Desde aquí ya no hay otro hilo: no hace falta el mutex */
+    /* Desde aquí ya no hay otros hilos: no hace falta el mutex */
     int t_final = segundos_transcurridos();
     printf("\n");
     disco_mostrar_mapa(&disco);

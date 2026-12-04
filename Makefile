@@ -10,9 +10,9 @@ all: $(PROGRAMA)
 $(PROGRAMA): $(FUENTES) $(CABECERAS)
 	$(CC) $(CFLAGS) $(FUENTES) -o $(PROGRAMA) $(LDFLAGS)
 
-# Version acelerada solo para probar: cada "segundo" dura 50 ms
+# Version acelerada solo para probar: cada "segundo" dura 200 ms
 rapido: $(FUENTES) $(CABECERAS)
-	$(CC) $(CFLAGS) -DTICK_MS=50 $(FUENTES) -o $(PROGRAMA)_rapido $(LDFLAGS)
+	$(CC) $(CFLAGS) -DTICK_MS=200 $(FUENTES) -o $(PROGRAMA)_rapido $(LDFLAGS)
 
 clean:
 	rm -f $(PROGRAMA) $(PROGRAMA)_rapido registro_fragmentacion.csv
