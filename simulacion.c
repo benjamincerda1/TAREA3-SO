@@ -1,0 +1,237 @@
+/*
+ * Simulación concurrente.
+ *
+ * Hilos:
+ *   - creador    : crea un archivo cada 2 s (desde t = 0)
+ *   - principal  : supervisa; espera a que la simulación termine
+ *
+ * Todo el estado compartido (disco, tabla de archivos, estadísticas) se
+ * protege con un solo mutex. Para dormir, cada hilo usa pthread_cond_timedwait sobre
+ * "cond_fin": así espera hasta su próximo segundo, pero si la simulación termina antes
+ * (pthread_cond_broadcast) se despierta de inmediato en vez de quedarse durmiendo.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <time.h>
+#include <pthread.h>
+#include "simulacion.h"
+#include "disco.h"
+#include "asignacion.h"
+
+/* Duración de un "segundo" de simulación en ms. Siempre 1000;
+   solo se cambia al compilar para pruebas rápidas (make rapido). */
+#ifndef TICK_MS
+#define TICK_MS 1000
+#endif
+
+#define PERIODO_CREACION    2   /* crear un archivo cada 2 s */
+
+typedef struct {
+    int    creados;
+} Estadisticas;
+
+/* ===================== Estado compartido (protegido por "mutex") ===================== */
+
+static const Parametros *param;
+static Disco         disco;
+static Archivo     **archivos = NULL;   /* archivos vigentes en el disco */
+static int           n_archivos = 0;
+static int           capacidad_archivos = 0;
+static int           siguiente_id = 1;
+static Estadisticas  stats;
+
+static int           activa = 1;        /* 1 mientras la simulación corre */
+
+static pthread_mutex_t mutex    = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  cond_fin = PTHREAD_COND_INITIALIZER;
+static struct timespec t_inicio;
+
+/* ===================== Manejo del tiempo ===================== */
+
+static struct timespec sumar_ms(struct timespec base, long ms)
+{
+    base.tv_sec  += ms / 1000;
+    base.tv_nsec += (ms % 1000) * 1000000L;
+    if (base.tv_nsec >= 1000000000L) {
+        base.tv_sec++;
+        base.tv_nsec -= 1000000000L;
+    }
+    return base;
+}
+
+static int segundos_transcurridos(void)
+{
+    struct timespec ahora;
+    clock_gettime(CLOCK_REALTIME, &ahora);
+    long ms = (ahora.tv_sec - t_inicio.tv_sec) * 1000L
+            + (ahora.tv_nsec - t_inicio.tv_nsec) / 1000000L;
+    return (int)(ms / TICK_MS);
+}
+
+/*
+ * Duerme hasta el segundo "seg" de la simulación (medido desde t_inicio, así no se acumula
+ * desfase) o hasta que la simulación termine. Se llama con el mutex tomado:
+ * pthread_cond_timedwait lo suelta mientras espera y lo vuelve a tomar al despertar.
+ * Retorna 1 si la simulación sigue activa.
+ */
+static int esperar_hasta(int seg)
+{
+    struct timespec limite = sumar_ms(t_inicio, (long)seg * TICK_MS);
+
+    while (activa) {
+        if (pthread_cond_timedwait(&cond_fin, &mutex, &limite) == ETIMEDOUT)
+            break;   /* llegó la hora */
+        /* si no fue timeout: o terminó la simulación, o fue un despertar espurio -> se revisa de nuevo */
+    }
+    return activa;
+}
+
+/* Marca el fin y despierta a todos los hilos que estén esperando. Se llama con el mutex tomado. */
+static void terminar_simulacion(void)
+{
+    activa = 0;
+    pthread_cond_broadcast(&cond_fin);
+}
+
+/* ===================== Tabla de archivos ===================== */
+
+static void agregar_archivo(Archivo *a)
+{
+    if (n_archivos == capacidad_archivos) {
+        int nueva = capacidad_archivos == 0 ? 16 : capacidad_archivos * 2;
+        Archivo **tmp = realloc(archivos, nueva * sizeof(Archivo *));
+        if (tmp == NULL) {
+            fprintf(stderr, "Error: sin memoria para la tabla de archivos\n");
+            exit(EXIT_FAILURE);
+        }
+        archivos = tmp;
+        capacidad_archivos = nueva;
+    }
+    archivos[n_archivos++] = a;
+}
+
+/* ===================== Eventos (siempre se ejecutan con el mutex tomado) ===================== */
+
+static void evento_crear(int t)
+{
+    Archivo *a = malloc(sizeof(Archivo));
+    if (a == NULL) {
+        fprintf(stderr, "Error: sin memoria\n");
+        terminar_simulacion();
+        return;
+    }
+    a->id = siguiente_id;
+    a->tam_kb = param->min_kb + rand() % (param->max_kb - param->min_kb + 1);
+
+    ResultadoAsignacion r = asignar_archivo(&disco, param->mecanismo, a);
+    if (r != ASIG_OK) {
+        printf("[t=%3ds] CREAR    archivo #%d (%d KB) necesita %d bloques -> NO SE PUDO ASIGNAR\n",
+               t, a->id, a->tam_kb, a->n_datos + a->n_indices);
+        free(a);
+        terminar_simulacion();
+        return;
+    }
+
+    siguiente_id++;
+    agregar_archivo(a);
+    stats.creados++;
+
+    printf("[t=%3ds] CREAR    archivo #%d | %d KB -> %d bloques", t, a->id, a->tam_kb, a->n_datos);
+    if (param->mecanismo == INDEXADA)
+        printf(" de datos + %d indice(s)", a->n_indices);
+    else if (param->mecanismo == ENLAZADA)
+        printf(" (%d B de punteros)", a->n_datos * TAM_PUNTERO);
+    printf("\n");
+
+    mostrar_bloques_archivo(&disco, param->mecanismo, a);
+    printf("         libres: %d/%d bloques\n", disco.libres, disco.num_bloques);
+}
+
+/* ===================== Hilos ===================== */
+
+/* El hilo toma el mutex una vez y solo lo suelta mientras duerme en esperar_hasta() */
+
+static void *hilo_creador(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&mutex);
+    for (int seg = 0; esperar_hasta(seg); seg += PERIODO_CREACION)
+        evento_crear(seg);
+    pthread_mutex_unlock(&mutex);
+    return NULL;
+}
+
+/* ===================== Estadísticas finales ===================== */
+
+static void mostrar_resumen(int t_final)
+{
+    printf("\n--- Resumen (t=%d s) ---\n", t_final);
+    printf("Archivos creados: %d | en disco: %d\n", stats.creados, n_archivos);
+    printf("Bloques libres: %d / %d\n", disco.libres, disco.num_bloques);
+}
+
+static void liberar_todo(void)
+{
+    for (int i = 0; i < n_archivos; i++) {
+        free(archivos[i]->datos);
+        free(archivos[i]->indices);
+        free(archivos[i]);
+    }
+    free(archivos);
+    disco_destruir(&disco);
+}
+
+/* ===================== Programa de la simulación ===================== */
+
+static void mostrar_encabezado(void)
+{
+    printf("\n=== Simulacion: asignacion %s ===\n", nombre_mecanismo(param->mecanismo));
+    printf("Disco %d MB | bloque %d KB (%d B) | %d bloques | archivos de %d a %d KB | semilla %u\n",
+           param->tam_disco_mb, param->tam_bloque_kb, disco.tam_bloque, disco.num_bloques,
+           param->min_kb, param->max_kb, param->semilla);
+    if (param->mecanismo == ENLAZADA)
+        printf("Cada bloque guarda un puntero de %d B -> %d B de datos por bloque\n",
+               TAM_PUNTERO, disco.tam_bloque - TAM_PUNTERO);
+    else if (param->mecanismo == INDEXADA)
+        printf("Cada bloque indice guarda %d punteros (%d a datos + 1 al siguiente indice)\n",
+               disco.tam_bloque / TAM_PUNTERO, disco.tam_bloque / TAM_PUNTERO - 1);
+    printf("Hilo creador: un archivo cada %d s\n\n", PERIODO_CREACION);
+}
+
+int simulacion_ejecutar(const Parametros *p)
+{
+    param = p;
+
+    if (!disco_crear(&disco, p->tam_disco_mb, p->tam_bloque_kb)) {
+        fprintf(stderr, "Error: no hay memoria para representar el disco\n");
+        return EXIT_FAILURE;
+    }
+
+    mostrar_encabezado();
+    clock_gettime(CLOCK_REALTIME, &t_inicio);
+
+    pthread_t creador;
+    if (pthread_create(&creador, NULL, hilo_creador, NULL) != 0) {
+        fprintf(stderr, "Error: no se pudo crear el hilo\n");
+        exit(EXIT_FAILURE);
+    }
+
+    /* El hilo principal espera a que algún hilo termine la simulación */
+    pthread_mutex_lock(&mutex);
+    while (activa)
+        pthread_cond_wait(&cond_fin, &mutex);
+    pthread_mutex_unlock(&mutex);
+
+    pthread_join(creador, NULL);
+
+    /* Desde aquí ya no hay otro hilo: no hace falta el mutex */
+    int t_final = segundos_transcurridos();
+    printf("\n");
+    disco_mostrar_mapa(&disco);
+    mostrar_resumen(t_final);
+    liberar_todo();
+    return EXIT_SUCCESS;
+}

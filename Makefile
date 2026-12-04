@@ -1,8 +1,8 @@
 CC        = gcc
 CFLAGS    = -Wall -Wextra -std=c17
 LDFLAGS   = -lpthread
-FUENTES   = main.c parametros.c disco.c asignacion.c
-CABECERAS = parametros.h disco.h asignacion.h
+FUENTES   = main.c parametros.c disco.c asignacion.c simulacion.c
+CABECERAS = parametros.h disco.h asignacion.h simulacion.h
 PROGRAMA  = simulador
 
 all: $(PROGRAMA)
@@ -10,7 +10,11 @@ all: $(PROGRAMA)
 $(PROGRAMA): $(FUENTES) $(CABECERAS)
 	$(CC) $(CFLAGS) $(FUENTES) -o $(PROGRAMA) $(LDFLAGS)
 
-clean:
-	rm -f $(PROGRAMA)
+# Version acelerada solo para probar: cada "segundo" dura 50 ms
+rapido: $(FUENTES) $(CABECERAS)
+	$(CC) $(CFLAGS) -DTICK_MS=50 $(FUENTES) -o $(PROGRAMA)_rapido $(LDFLAGS)
 
-.PHONY: all clean
+clean:
+	rm -f $(PROGRAMA) $(PROGRAMA)_rapido registro_fragmentacion.csv
+
+.PHONY: all rapido clean
