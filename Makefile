@@ -1,8 +1,8 @@
 CC        = gcc
 CFLAGS    = -Wall -Wextra -std=c17
 LDFLAGS   = -lpthread
-FUENTES   = main.c parametros.c
-CABECERAS = parametros.h
+FUENTES   = main.c parametros.c disco.c
+CABECERAS = parametros.h disco.h
 PROGRAMA  = simulador
 
 all: $(PROGRAMA)
