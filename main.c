@@ -21,8 +21,8 @@ int main(int argc, char *argv[])
     obtener_parametros(argc, argv, &p);
     srand(p.semilla);
 
-    if (p.mecanismo != CONTIGUA) {
-        printf("Por ahora solo esta implementada la asignacion contigua\n");
+    if (p.mecanismo == INDEXADA) {
+        printf("La asignacion indexada aun no esta implementada\n");
         return EXIT_SUCCESS;
     }
 

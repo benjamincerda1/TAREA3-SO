@@ -2,10 +2,14 @@
 #include <stdlib.h>
 #include "asignacion.h"
 
-/* Bytes de datos del archivo que caben en un bloque */
+#define MAX_MOSTRAR 10   /* cuántos bloques se imprimen como máximo en las listas */
+
+/* Bytes de datos del archivo que caben en un bloque.
+   En enlazada cada bloque pierde TAM_PUNTERO bytes para apuntar al siguiente. */
 int bytes_datos_por_bloque(Mecanismo m, int tam_bloque)
 {
-    (void)m;
+    if (m == ENLAZADA)
+        return tam_bloque - TAM_PUNTERO;
     return tam_bloque;
 }
 
@@ -48,6 +52,23 @@ static int buscar_hueco_contiguo(const Disco *d, int n)
     return -1;
 }
 
+/*
+ * Toma n bloques libres cualquiera (no necesitan estar juntos).
+ * Se parte desde una posición aleatoria y se recorre el disco en forma circular,
+ * para simular que el SO no garantiza que los bloques queden seguidos.
+ */
+static void tomar_bloques_libres(const Disco *d, int n, int *salida)
+{
+    int partida = rand() % d->num_bloques;
+    int k = 0;
+
+    for (int i = 0; i < d->num_bloques && k < n; i++) {
+        int b = (partida + i) % d->num_bloques;
+        if (d->dueno[b] == LIBRE)
+            salida[k++] = b;
+    }
+}
+
 /* ---------------- Asignación ---------------- */
 
 static void asignar_contigua(Disco *d, Archivo *a, int inicio)
@@ -57,6 +78,20 @@ static void asignar_contigua(Disco *d, Archivo *a, int inicio)
         a->datos[i] = inicio + i;
         disco_ocupar(d, inicio + i, a->id, 'D');
     }
+}
+
+static void asignar_enlazada(Disco *d, Archivo *a)
+{
+    tomar_bloques_libres(d, a->n_datos, a->datos);
+
+    for (int i = 0; i < a->n_datos; i++)
+        disco_ocupar(d, a->datos[i], a->id, 'D');
+
+    /* Cada bloque guarda el puntero al siguiente; el último queda en FIN_CADENA */
+    for (int i = 0; i < a->n_datos - 1; i++)
+        d->siguiente[a->datos[i]] = a->datos[i + 1];
+
+    a->inicio = a->datos[0];
 }
 
 /*
@@ -92,7 +127,9 @@ ResultadoAsignacion asignar_archivo(Disco *d, Mecanismo m, Archivo *a)
 
     if (m == CONTIGUA)
         asignar_contigua(d, a, inicio);
-    /* TODO: enlazada e indexada */
+    else if (m == ENLAZADA)
+        asignar_enlazada(d, a);
+    /* TODO: indexada */
 
     return ASIG_OK;
 }
@@ -113,6 +150,16 @@ void liberar_archivo(Disco *d, Archivo *a)
 
 /* ---------------- Acceso a una posición lógica ---------------- */
 
+/* Imprime un paso del recorrido, cortando la lista si es muy larga */
+static void mostrar_paso(int paso, int bloque, int total_pasos)
+{
+    if (paso < MAX_MOSTRAR - 1 || paso == total_pasos - 1) {
+        printf("%s%d", paso == 0 ? "" : " -> ", bloque);
+    } else if (paso == MAX_MOSTRAR - 1) {
+        printf(" -> ... (%d bloques mas)", total_pasos - MAX_MOSTRAR);
+    }
+}
+
 /*
  * Localiza el bloque físico que contiene el byte "posicion" del archivo,
  * usando SOLO lo que el mecanismo permite saber (inicio + punteros del disco),
@@ -131,8 +178,20 @@ ResultadoAcceso acceder_posicion(const Disco *d, Mecanismo m, const Archivo *a, 
         r.bloque_fisico = a->inicio + r.bloque_logico;
         r.accesos = 1;
         printf("%d (calculo directo: inicio %d + %d)", r.bloque_fisico, a->inicio, r.bloque_logico);
+
+    } else if (m == ENLAZADA) {
+        /* Hay que leer la cadena desde el primer bloque, siguiendo los punteros. */
+        int total_pasos = r.bloque_logico + 1;
+        int actual = a->inicio;
+        mostrar_paso(0, actual, total_pasos);
+        for (int i = 1; i < total_pasos; i++) {
+            actual = d->siguiente[actual];   /* puntero leído del bloque anterior */
+            mostrar_paso(i, actual, total_pasos);
+        }
+        r.bloque_fisico = actual;
+        r.accesos = total_pasos;
     } else {
-        /* TODO: enlazada e indexada */
+        /* TODO: indexada */
         r.bloque_fisico = -1;
         r.accesos = 0;
     }
@@ -143,6 +202,14 @@ ResultadoAcceso acceder_posicion(const Disco *d, Mecanismo m, const Archivo *a, 
 
 /* ---------------- Mostrar ubicación de un archivo ---------------- */
 
+static void mostrar_lista(const int *bloques, int n, const char *separador)
+{
+    for (int i = 0; i < n && i < MAX_MOSTRAR; i++)
+        printf("%s%d", i == 0 ? "" : separador, bloques[i]);
+    if (n > MAX_MOSTRAR)
+        printf("%s... (+%d)", separador, n - MAX_MOSTRAR);
+}
+
 void mostrar_bloques_archivo(const Disco *d, Mecanismo m, const Archivo *a)
 {
     (void)d;
@@ -150,6 +217,10 @@ void mostrar_bloques_archivo(const Disco *d, Mecanismo m, const Archivo *a)
     if (m == CONTIGUA) {
         printf("bloques %d..%d (inicio=%d, largo=%d)",
                a->inicio, a->inicio + a->n_datos - 1, a->inicio, a->n_datos);
+    } else if (m == ENLAZADA) {
+        printf("cadena ");
+        mostrar_lista(a->datos, a->n_datos, " -> ");
+        printf(" -> FIN");
     }
     printf("\n");
 }
