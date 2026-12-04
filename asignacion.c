@@ -1,0 +1,155 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include "asignacion.h"
+
+/* Bytes de datos del archivo que caben en un bloque */
+int bytes_datos_por_bloque(Mecanismo m, int tam_bloque)
+{
+    (void)m;
+    return tam_bloque;
+}
+
+/* Bloques de datos = techo(tamaño / bytes útiles por bloque) */
+int bloques_datos_necesarios(Mecanismo m, int tam_kb, int tam_bloque)
+{
+    long bytes = (long)tam_kb * 1024;
+    int util = bytes_datos_por_bloque(m, tam_bloque);
+    return (int)((bytes + util - 1) / util);
+}
+
+/* Bloques índice que necesita el archivo (solo indexada) */
+int bloques_indice_necesarios(Mecanismo m, int n_datos, int tam_bloque)
+{
+    /* Se completa junto con la asignacion indexada */
+    (void)m;
+    (void)n_datos;
+    (void)tam_bloque;
+    return 0;
+}
+
+/* ---------------- Funciones auxiliares de búsqueda ---------------- */
+
+/* First-fit: primer tramo de n bloques libres seguidos. Retorna el inicio o -1. */
+static int buscar_hueco_contiguo(const Disco *d, int n)
+{
+    int inicio = 0, largo = 0;
+
+    for (int b = 0; b < d->num_bloques; b++) {
+        if (d->dueno[b] == LIBRE) {
+            if (largo == 0)
+                inicio = b;
+            largo++;
+            if (largo == n)
+                return inicio;
+        } else {
+            largo = 0;
+        }
+    }
+    return -1;
+}
+
+/* ---------------- Asignación ---------------- */
+
+static void asignar_contigua(Disco *d, Archivo *a, int inicio)
+{
+    a->inicio = inicio;
+    for (int i = 0; i < a->n_datos; i++) {
+        a->datos[i] = inicio + i;
+        disco_ocupar(d, inicio + i, a->id, 'D');
+    }
+}
+
+/*
+ * Intenta ubicar el archivo a->tam_kb en el disco.
+ * Si no se puede, el disco queda intacto y se indica el motivo.
+ */
+ResultadoAsignacion asignar_archivo(Disco *d, Mecanismo m, Archivo *a)
+{
+    a->n_datos   = bloques_datos_necesarios(m, a->tam_kb, d->tam_bloque);
+    a->n_indices = bloques_indice_necesarios(m, a->n_datos, d->tam_bloque);
+    a->datos     = NULL;
+    a->indices   = NULL;
+
+    int total = a->n_datos + a->n_indices;
+    if (total > d->libres)
+        return ASIG_SIN_ESPACIO;
+
+    int inicio = 0;
+    if (m == CONTIGUA) {
+        inicio = buscar_hueco_contiguo(d, a->n_datos);
+        if (inicio < 0)
+            return ASIG_FRAGMENTACION;   /* hay espacio total, pero ningún hueco alcanza */
+    }
+
+    a->datos = malloc(a->n_datos * sizeof(int));
+    if (a->n_indices > 0)
+        a->indices = malloc(a->n_indices * sizeof(int));
+    if (a->datos == NULL || (a->n_indices > 0 && a->indices == NULL)) {
+        free(a->datos);
+        free(a->indices);
+        return ASIG_SIN_MEMORIA;
+    }
+
+    if (m == CONTIGUA)
+        asignar_contigua(d, a, inicio);
+    /* TODO: enlazada e indexada */
+
+    return ASIG_OK;
+}
+
+/* Devuelve al disco todos los bloques del archivo (datos e índices) */
+void liberar_archivo(Disco *d, Archivo *a)
+{
+    for (int i = 0; i < a->n_datos; i++)
+        disco_liberar(d, a->datos[i]);
+    for (int i = 0; i < a->n_indices; i++)
+        disco_liberar(d, a->indices[i]);
+
+    free(a->datos);
+    free(a->indices);
+    a->datos = NULL;
+    a->indices = NULL;
+}
+
+/* ---------------- Acceso a una posición lógica ---------------- */
+
+/*
+ * Localiza el bloque físico que contiene el byte "posicion" del archivo,
+ * usando SOLO lo que el mecanismo permite saber (inicio + punteros del disco),
+ * y cuenta cuántas lecturas de disco fueron necesarias.
+ */
+ResultadoAcceso acceder_posicion(const Disco *d, Mecanismo m, const Archivo *a, long posicion)
+{
+    ResultadoAcceso r;
+    int util = bytes_datos_por_bloque(m, d->tam_bloque);
+    r.bloque_logico = (int)(posicion / util);
+
+    printf("         recorrido: ");
+
+    if (m == CONTIGUA) {
+        /* Cálculo directo: inicio + bloque lógico. Una sola lectura. */
+        r.bloque_fisico = a->inicio + r.bloque_logico;
+        r.accesos = 1;
+        printf("%d (calculo directo: inicio %d + %d)", r.bloque_fisico, a->inicio, r.bloque_logico);
+    } else {
+        /* TODO: enlazada e indexada */
+        r.bloque_fisico = -1;
+        r.accesos = 0;
+    }
+
+    printf("\n");
+    return r;
+}
+
+/* ---------------- Mostrar ubicación de un archivo ---------------- */
+
+void mostrar_bloques_archivo(const Disco *d, Mecanismo m, const Archivo *a)
+{
+    (void)d;
+    printf("         ubicacion: ");
+    if (m == CONTIGUA) {
+        printf("bloques %d..%d (inicio=%d, largo=%d)",
+               a->inicio, a->inicio + a->n_datos - 1, a->inicio, a->n_datos);
+    }
+    printf("\n");
+}
