@@ -209,6 +209,7 @@ Al final se muestra:
    de señales no es seguro usar mutex ni `printf`. El hilo principal revisa esa bandera cada 100 ms y, si
    está activa, termina la simulación igual que en el caso normal (`broadcast`, `join` y estadísticas).
 8. **Memoria**: todo lo pedido con `malloc` se libera al terminar.
+9. **Semilla opcional**: los tamaños de archivo y las elecciones al azar salen de `rand()`. Si se entrega una semilla, la secuencia de números se repite y se puede reproducir una corrida (por ejemplo, para mostrar en el video un caso donde la contigua termina por fragmentación externa). Si no se entrega, se usa la hora actual y cada corrida es distinta; igual la semilla usada se muestra en el encabezado, para poder repetirla. Como los hilos pueden cambiar el orden de los eventos de un mismo segundo, la repetición es muy parecida pero no idéntica.
 
 ---
 
